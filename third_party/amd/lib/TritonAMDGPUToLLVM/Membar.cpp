@@ -9,6 +9,7 @@
 #include "third_party/amd/include/Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "triton/Analysis/Allocation.h"
 #include "triton/Analysis/BufferRegion.h"
+#include "triton/Analysis/Membar/AsyncCopyDrain.h"
 #include "triton/Analysis/Membar/Pass.h"
 #include "triton/Analysis/Utility.h"
 
@@ -41,6 +42,21 @@ struct TritonAMDGPUMembar
 
     if (targetInfo.requiresAliasInfoForAsyncOps())
       AMD::annotateLocalLoadsSyncedViaAsyncWait(mod);
+
+    // With async marks, only an async wait completes an async copy.
+    if (targetInfo.useAsyncMarks()) {
+      membar::AsyncCopyHooks hooks;
+      hooks.getCopyDest = [](Operation *op) -> std::optional<Value> {
+        if (auto copy = dyn_cast<amdgpu::BufferLoadToLocalOp>(op))
+          return copy.getDest();
+        return std::nullopt;
+      };
+      hooks.completesAllCopies = [](Operation *op) {
+        auto wait = dyn_cast<amdgpu::AsyncWaitOp>(op);
+        return wait && wait.getNumInst() == 0;
+      };
+      membar::drainInFlightCopiesBeforeReuse(mod, allocation, hooks);
+    }
 
     auto solver = createDataFlowSolver();
     auto *regions = solver->load<BufferRegionAnalysis>(

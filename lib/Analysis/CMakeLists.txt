@@ -3,6 +3,7 @@ add_triton_library(TritonAnalysis
   Allocation.cpp
   BufferRegion.cpp
   BufferIndexAnalysis.cpp
+  Membar/AsyncCopyDrain.cpp
   Membar/AsyncFenceModel.cpp
   Membar/CFGBuilder.cpp
   Membar/Solver.cpp

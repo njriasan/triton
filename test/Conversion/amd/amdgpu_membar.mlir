@@ -1,4 +1,5 @@
 // RUN: triton-opt %s -split-input-file --convert-scf-to-cf --allocate-shared-memory --triton-amdgpu-membar='gfx-arch=gfx942' | FileCheck %s
+// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --allocate-shared-memory --triton-amdgpu-membar='gfx-arch=gfx1250' | FileCheck %s --check-prefix=NOMARKS
 
 #AL = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
 #A_SHARED = #ttg.swizzled_shared<{vec = 2, perPhase = 2, maxPhase = 4, order = [1, 0]}>
@@ -91,6 +92,156 @@ tt.func @pipelined_async_copy_local_to_global_3(%A: !tt.ptr<f16>, %B: !tt.ptr<f1
   // CHECK-NEXT: ttg.barrier local
   // CHECK-NOT: ttg.barrier local
   // CHECK: tt.return
+  tt.return
+}
+
+// A copy can still be writing a buffer after the buffer dies. Before another
+// buffer reuses those bytes, every wave waits for its copies and then meets the
+// others: a barrier alone does not complete a copy.
+// CHECK-LABEL: in_flight_copy_before_buffer_reuse
+// NOMARKS-LABEL: in_flight_copy_before_buffer_reuse
+tt.func @in_flight_copy_before_buffer_reuse(%A: !tt.ptr<f16>) {
+  %offset = arith.constant dense<0> : tensor<128x32xi32, #AL>
+  %zero = arith.constant dense<0.000000e+00> : tensor<128x32xf16, #AL>
+  %alloc1 = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %async = amdg.buffer_load_to_local %A[%offset] into %alloc1 : !tt.ptr<f16>[tensor<128x32xi32, #AL>] -> <128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %commit = ttg.async_commit_group tokens %async
+  ttg.local_dealloc %alloc1 : !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  // CHECK: ttg.local_dealloc
+  // CHECK-NEXT: ttg.async_wait {num = 0 : i32}
+  // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: ttg.local_alloc %
+  // NOMARKS: ttg.local_dealloc
+  // NOMARKS-NEXT: ttg.barrier local
+  // NOMARKS-NEXT: ttg.local_alloc %
+  %alloc2 = ttg.local_alloc %zero {allocation.offset = 0 : i32} : (tensor<128x32xf16, #AL>) -> !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  tt.return
+}
+
+// A copy completed by an async wait needs nothing more than the barrier that
+// publishes the wait.
+// CHECK-LABEL: drained_copy_before_buffer_reuse
+tt.func @drained_copy_before_buffer_reuse(%A: !tt.ptr<f16>) {
+  %offset = arith.constant dense<0> : tensor<128x32xi32, #AL>
+  %zero = arith.constant dense<0.000000e+00> : tensor<128x32xf16, #AL>
+  %alloc1 = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %async = amdg.buffer_load_to_local %A[%offset] into %alloc1 : !tt.ptr<f16>[tensor<128x32xi32, #AL>] -> <128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %commit = ttg.async_commit_group tokens %async
+  %wait = ttg.async_wait %commit {num = 0 : i32}
+  ttg.local_dealloc %alloc1 : !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  // CHECK: ttg.local_dealloc
+  // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: ttg.local_alloc %
+  %alloc2 = ttg.local_alloc %zero {allocation.offset = 0 : i32} : (tensor<128x32xf16, #AL>) -> !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  tt.return
+}
+
+// wait(1) completes every group but the newest, so the copy into %alloc1 is
+// done; wait(2) leaves it outstanding.
+// CHECK-LABEL: older_group_completed_before_buffer_reuse
+tt.func @older_group_completed_before_buffer_reuse(%A: !tt.ptr<f16>) {
+  %offset = arith.constant dense<0> : tensor<128x32xi32, #AL>
+  %zero = arith.constant dense<0.000000e+00> : tensor<128x32xf16, #AL>
+  %alloc1 = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %alloc3 = ttg.local_alloc {allocation.offset = 8192 : i32} : () -> !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %async1 = amdg.buffer_load_to_local %A[%offset] into %alloc1 : !tt.ptr<f16>[tensor<128x32xi32, #AL>] -> <128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %commit1 = ttg.async_commit_group tokens %async1
+  %async3 = amdg.buffer_load_to_local %A[%offset] into %alloc3 : !tt.ptr<f16>[tensor<128x32xi32, #AL>] -> <128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %commit3 = ttg.async_commit_group tokens %async3
+  %wait = ttg.async_wait %commit3 {num = 1 : i32}
+  ttg.local_dealloc %alloc1 : !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  // CHECK: ttg.local_dealloc
+  // CHECK-NOT: ttg.async_wait
+  // CHECK: ttg.local_alloc %
+  %alloc2 = ttg.local_alloc %zero {allocation.offset = 0 : i32} : (tensor<128x32xf16, #AL>) -> !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %wait3 = ttg.async_wait %commit3 {num = 0 : i32}
+  %value = ttg.local_load %alloc3 : !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable> -> tensor<128x32xf16, #AL>
+  tt.return
+}
+
+// CHECK-LABEL: older_group_outstanding_before_buffer_reuse
+tt.func @older_group_outstanding_before_buffer_reuse(%A: !tt.ptr<f16>) {
+  %offset = arith.constant dense<0> : tensor<128x32xi32, #AL>
+  %zero = arith.constant dense<0.000000e+00> : tensor<128x32xf16, #AL>
+  %alloc1 = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %alloc3 = ttg.local_alloc {allocation.offset = 8192 : i32} : () -> !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %async1 = amdg.buffer_load_to_local %A[%offset] into %alloc1 : !tt.ptr<f16>[tensor<128x32xi32, #AL>] -> <128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %commit1 = ttg.async_commit_group tokens %async1
+  %async3 = amdg.buffer_load_to_local %A[%offset] into %alloc3 : !tt.ptr<f16>[tensor<128x32xi32, #AL>] -> <128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %commit3 = ttg.async_commit_group tokens %async3
+  %wait = ttg.async_wait %commit3 {num = 2 : i32}
+  ttg.local_dealloc %alloc1 : !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  // CHECK: ttg.local_dealloc
+  // CHECK-NEXT: ttg.async_wait {num = 0 : i32}
+  // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: ttg.local_alloc %
+  %alloc2 = ttg.local_alloc %zero {allocation.offset = 0 : i32} : (tensor<128x32xf16, #AL>) -> !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %value = ttg.local_load %alloc3 : !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable> -> tensor<128x32xf16, #AL>
+  tt.return
+}
+
+// A wait completes only committed copies, so an uncommitted one is committed
+// first.
+// CHECK-LABEL: uncommitted_copy_before_buffer_reuse
+tt.func @uncommitted_copy_before_buffer_reuse(%A: !tt.ptr<f16>) {
+  %offset = arith.constant dense<0> : tensor<128x32xi32, #AL>
+  %zero = arith.constant dense<0.000000e+00> : tensor<128x32xf16, #AL>
+  %alloc1 = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %async = amdg.buffer_load_to_local %A[%offset] into %alloc1 : !tt.ptr<f16>[tensor<128x32xi32, #AL>] -> <128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  ttg.local_dealloc %alloc1 : !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  // CHECK: ttg.local_dealloc
+  // CHECK-NEXT: ttg.async_commit_group
+  // CHECK-NEXT: ttg.async_wait {num = 0 : i32}
+  // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: ttg.local_alloc %
+  %alloc2 = ttg.local_alloc %zero {allocation.offset = 0 : i32} : (tensor<128x32xf16, #AL>) -> !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  tt.return
+}
+
+// The last prefetch of a pipelined loop is still in flight at the exit.
+// CHECK-LABEL: in_flight_prefetch_after_loop
+tt.func @in_flight_prefetch_after_loop(%A: !tt.ptr<f16>, %n: i32) {
+  %c0_i32 = arith.constant 0 : i32
+  %c1_i32 = arith.constant 1 : i32
+  %c2_i32 = arith.constant 2 : i32
+  %offset = arith.constant dense<0> : tensor<128x32xi32, #AL>
+  %zero = arith.constant dense<0.000000e+00> : tensor<128x32xf16, #AL>
+  %ring = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<2x128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  scf.for %i = %c0_i32 to %n step %c1_i32 : i32 {
+    %index = arith.remsi %i, %c2_i32 : i32
+    %slot = ttg.memdesc_index %ring[%index] : !ttg.memdesc<2x128x32xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+    %async = amdg.buffer_load_to_local %A[%offset] into %slot : !tt.ptr<f16>[tensor<128x32xi32, #AL>] -> <128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+    %commit = ttg.async_commit_group tokens %async
+    %wait = ttg.async_wait %commit {num = 1 : i32}
+    scf.yield
+  }
+  ttg.local_dealloc %ring : !ttg.memdesc<2x128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  // CHECK: ttg.local_dealloc
+  // CHECK-NEXT: ttg.async_wait {num = 0 : i32}
+  // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: ttg.local_alloc %
+  %alloc2 = ttg.local_alloc %zero {allocation.offset = 0 : i32} : (tensor<128x32xf16, #AL>) -> !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  tt.return
+}
+
+// A new copy into reused bytes must not race an old one, even though Membar
+// needs no barrier between two copies otherwise.
+// CHECK-LABEL: in_flight_copy_before_copy_into_reused_bytes
+tt.func @in_flight_copy_before_copy_into_reused_bytes(%A: !tt.ptr<f16>) {
+  %offset = arith.constant dense<0> : tensor<128x32xi32, #AL>
+  %alloc1 = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %async1 = amdg.buffer_load_to_local %A[%offset] into %alloc1 : !tt.ptr<f16>[tensor<128x32xi32, #AL>] -> <128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %commit1 = ttg.async_commit_group tokens %async1
+  ttg.local_dealloc %alloc1 : !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %alloc2 = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  // CHECK: ttg.local_alloc
+  // CHECK: ttg.local_alloc
+  // CHECK-NEXT: ttg.async_wait {num = 0 : i32}
+  // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: amdg.buffer_load_to_local
+  %async2 = amdg.buffer_load_to_local %A[%offset] into %alloc2 : !tt.ptr<f16>[tensor<128x32xi32, #AL>] -> <128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %commit2 = ttg.async_commit_group tokens %async2
+  %wait2 = ttg.async_wait %commit2 {num = 0 : i32}
   tt.return
 }
 
