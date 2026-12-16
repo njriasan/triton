@@ -6,6 +6,7 @@
 
 #include "triton/Analysis/Allocation.h"
 #include "triton/Analysis/BufferRegion.h"
+#include "triton/Analysis/Membar/AsyncCopyDrain.h"
 #include "triton/Analysis/Membar/MBarrierArrivals.h"
 #include "triton/Analysis/Membar/Pass.h"
 #include "triton/Analysis/Utility.h"
@@ -33,6 +34,8 @@ struct TritonNvidiaGPUMembar
     NVIDIA::TargetInfo targetInfo(computeCapability, ptxVersion);
     ModuleAllocation allocation(
         mod, ttng::getNvidiaAllocationAnalysisScratchSizeFn(targetInfo));
+    // Only cp.async.wait_group completes a cp.async; bar.sync does not.
+    membar::drainInFlightCopiesBeforeReuse(mod, allocation);
     auto solver = createDataFlowSolver();
     auto *regions = solver->load<triton::BufferRegionAnalysis>(
         triton::BufferRegionAnalysis::Mode::AllMemory, &allocation);
