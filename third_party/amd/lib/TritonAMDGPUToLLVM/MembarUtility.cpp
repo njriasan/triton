@@ -40,4 +40,21 @@ bool membarFilter(const membar::SMemAccess &source,
   return false;
 }
 
+MembarFilterFn getMembarFilter(bool useAsyncMarks) {
+  if (!useAsyncMarks)
+    return membarFilter;
+  return [](const membar::SMemAccess &source, const membar::SMemAccess &sink,
+            Allocation &allocation) {
+    if (membarFilter(source, sink, allocation))
+      return true;
+    // With async marks, only an async wait completes an async copy's write,
+    // so a barrier between the copy and a read orders nothing. The barrier
+    // after the wait comes from the wait's completion instead.
+    return source.exit == membar::SMemAccess::Write &&
+           sink.entry == membar::SMemAccess::Read &&
+           isa<amdgpu::BufferLoadToLocalOp, gpu::AsyncCopyGlobalToLocalOp>(
+               source.issuer);
+  };
+}
+
 } // namespace mlir::triton::AMD

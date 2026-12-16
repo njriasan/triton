@@ -48,12 +48,12 @@ struct TritonAMDGPUMembar
     if (failed(solver->initializeAndRun(mod)))
       llvm::report_fatal_error("failed to analyze allocated buffer regions");
 
+    MembarFilterFn filter = AMD::getMembarFilter(targetInfo.useAsyncMarks());
     // Phase-shifted waves rendezvous at different static pipeline stages.
     if (mod.walk([](amdgpu::CondBarrierOp) { return WalkResult::interrupt(); })
             .wasInterrupted()) {
-      AMD::ModuleMembarAnalysis(allocation, AMD::membarFilter).run(*regions);
-    } else if (failed(membar::placeBarriers(allocation, *regions,
-                                            AMD::membarFilter,
+      AMD::ModuleMembarAnalysis(allocation, filter).run(*regions);
+    } else if (failed(membar::placeBarriers(allocation, *regions, filter,
                                             membar::PlacementMode::Shared))) {
       return signalPassFailure();
     }
