@@ -1,12 +1,7 @@
 #ifndef TRITON_THIRD_PARTY_AMD_INCLUDE_TRITONAMDGPUTOLLVM_MEMBARUTILITY_H_
 #define TRITON_THIRD_PARTY_AMD_INCLUDE_TRITONAMDGPUTOLLVM_MEMBARUTILITY_H_
 
-namespace mlir {
-class Allocation;
-namespace triton::membar {
-struct SMemAccess;
-}
-} // namespace mlir
+#include "triton/Analysis/Membar/SmemModel.h"
 
 namespace mlir::triton::AMD {
 
@@ -29,6 +24,10 @@ namespace mlir::triton::AMD {
 /// thread to finish reading the tile (WAR). See amdgpu_membar.mlir.
 bool membarFilter(const membar::SMemAccess &source,
                   const membar::SMemAccess &sink, Allocation &allocation);
+
+/// membarFilter, plus, with async marks, the RAW edge from an async copy to a
+/// later read: only an async wait completes the copy, not a barrier.
+MembarFilterFn getMembarFilter(bool useAsyncMarks);
 } // namespace mlir::triton::AMD
 
 #endif // TRITON_THIRD_PARTY_AMD_INCLUDE_TRITONAMDGPUTOLLVM_MEMBARUTILITY_H_
