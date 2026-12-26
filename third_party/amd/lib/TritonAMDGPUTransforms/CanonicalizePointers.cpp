@@ -1677,8 +1677,9 @@ public:
 /// tt.annotate attaches compiler hints to its operand. The hints describe the
 /// whole pointer (base + offset), so they carry over to the base only while
 /// the offset is zero and the annotated value is the scalar base itself, e.g.
-/// tl.multiple_of on a pointer argument. Otherwise forward the fat pointer and
-/// drop the hints.
+/// tl.multiple_of on a pointer argument. Otherwise move the axis hints to
+/// the offset, which is the part of the fat pointer AxisInfo still sees once
+/// a load or store is materialized.
 class ConvertAnnotateOp
     : public PointerCanonicalizationPattern<tt::AnnotateOp> {
 public:
@@ -1698,17 +1699,74 @@ public:
     }
     Value fatPtrBase = remappedOperands[0];
     Value fatPtrOffset = remappedOperands[1];
-    if (annotateOp.getType() != fatPtrBase.getType() ||
-        !isIntZero(fatPtrOffset)) {
+    if (annotateOp.getType() == fatPtrBase.getType() &&
+        isIntZero(fatPtrOffset)) {
+      auto newBase =
+          tt::AnnotateOp::create(rewriter, annotateOp.getLoc(), fatPtrBase);
+      newBase->setAttrs(annotateOp->getAttrDictionary());
+      rewriter.replaceOpWithMultiple(annotateOp, {{newBase, fatPtrOffset}});
+      fatPtrs[{newBase, fatPtrOffset}] = fatPtrs.at({fatPtrBase, fatPtrOffset});
+      return success();
+    }
+
+    // A uniform base doesn't change how the elements are spaced, so
+    // contiguity and constancy carry over to the offset unchanged. The
+    // pointer's divisibility is in bytes and the offset counts elements.
+    // Transferring it can't manufacture alignment the base doesn't support:
+    // AxisInfo takes the gcd with the base's known divisibility for tt.addptr,
+    // and AMD's getContiguity(ptr, offset) takes the minimum with it.
+    SmallVector<NamedAttribute> offsetHints;
+    if (isa<tt::PointerType>(fatPtrBase.getType())) {
+      int64_t rank = 1;
+      if (auto tensorTy = dyn_cast<RankedTensorType>(fatPtrOffset.getType()))
+        rank = tensorTy.getRank();
+      int64_t elemBytes = std::max<int64_t>(
+          tt::getPointeeBitWidth(annotateOp.getType()) / 8, 1);
+      for (NamedAttribute attr : annotateOp->getDiscardableAttrs()) {
+        StringRef name = attr.getName().strref();
+        if (name != "tt.contiguity" && name != "tt.constancy" &&
+            name != "tt.divisibility")
+          continue;
+        bool isDivisibility = name == "tt.divisibility";
+        if (auto intAttr = dyn_cast<IntegerAttr>(attr.getValue())) {
+          if (rank != 1)
+            continue;
+          if (isDivisibility)
+            intAttr = IntegerAttr::get(
+                intAttr.getType(),
+                std::max<int64_t>(intAttr.getInt() / elemBytes, 1));
+          offsetHints.emplace_back(attr.getName(), intAttr);
+        } else if (auto denseAttr =
+                       dyn_cast<DenseIntElementsAttr>(attr.getValue())) {
+          if (denseAttr.getNumElements() != rank)
+            continue;
+          if (!isDivisibility) {
+            offsetHints.push_back(attr);
+            continue;
+          }
+          SmallVector<int32_t> divisibility;
+          for (APInt value : denseAttr.getValues<APInt>())
+            divisibility.push_back(
+                std::max<int64_t>(value.getSExtValue() / elemBytes, 1));
+          offsetHints.emplace_back(
+              attr.getName(),
+              DenseIntElementsAttr::get(
+                  RankedTensorType::get({rank}, rewriter.getI32Type()),
+                  divisibility));
+        }
+      }
+    }
+    if (offsetHints.empty()) {
       rewriter.replaceOpWithMultiple(annotateOp, {{fatPtrBase, fatPtrOffset}});
       return success();
     }
 
-    auto newBase =
-        tt::AnnotateOp::create(rewriter, annotateOp.getLoc(), fatPtrBase);
-    newBase->setAttrs(annotateOp->getAttrDictionary());
-    rewriter.replaceOpWithMultiple(annotateOp, {{newBase, fatPtrOffset}});
-    fatPtrs[{newBase, fatPtrOffset}] = fatPtrs.at({fatPtrBase, fatPtrOffset});
+    auto newOffset =
+        tt::AnnotateOp::create(rewriter, annotateOp.getLoc(), fatPtrOffset);
+    for (NamedAttribute attr : offsetHints)
+      newOffset->setDiscardableAttr(attr.getName(), attr.getValue());
+    rewriter.replaceOpWithMultiple(annotateOp, {{fatPtrBase, newOffset}});
+    fatPtrs[{fatPtrBase, newOffset}] = fatPtrs.at({fatPtrBase, fatPtrOffset});
     return success();
   }
 };
