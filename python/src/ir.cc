@@ -484,21 +484,16 @@ void init_triton_ir(py::module_ &m) {
              } else {
                auto arg = mlir::cast<BlockArgument>(self);
                Block *owner = arg.getOwner();
-               if (isa<FuncOp>(owner->getParentOp())) {
-                 // Arguments have no defining operation to carry the hint.
-                 // Place it at the block start so it also dominates uses
-                 // emitted before the hint, as for hints on operation results.
-                 OpBuilder builder(owner, owner->begin());
-                 auto annotate =
-                     AnnotateOp::create(builder, self.getLoc(), self);
-                 self.replaceAllUsesExcept(annotate.getResult(), annotate);
-                 self = annotate.getResult();
-                 annotate->setAttr(name, attr);
-               } else if (owner->isEntryBlock()) {
-                 int id = arg.getArgNumber();
-                 std::string attrName = name + "_arg" + std::to_string(id);
-                 owner->getParentOp()->setAttr(attrName, attr);
-               }
+               // Arguments have no defining operation to carry the hint.
+               // Place it at the block start so it also dominates uses
+               // emitted before the hint, as for hints on operation results.
+               // This covers loop-carried values and other region arguments,
+               // not only function arguments.
+               OpBuilder builder(owner, owner->begin());
+               auto annotate = AnnotateOp::create(builder, self.getLoc(), self);
+               self.replaceAllUsesExcept(annotate.getResult(), annotate);
+               self = annotate.getResult();
+               annotate->setAttr(name, attr);
              }
            })
       .def("get_shape",

@@ -1638,14 +1638,15 @@ module attributes {"ttg.num-warps" = 4 : i32} {
 
 // -----
 
-// A hint on a pointer with a non-zero offset does not apply to the base and is
-// dropped.
+// A hint on a pointer with a non-zero offset doesn't apply to the base. It
+// moves to the offset, with byte divisibility becoming element divisibility;
+// the canonicalizer then folds it into the offset's defining op.
 module attributes {"ttg.num-warps" = 4 : i32} {
   tt.func @annotate_pointer_tensor(%arg0: !tt.ptr<f32> {tt.pointer_range = 32 : i32}, %arg1: tensor<1024xf32>) {
     %0 = tt.make_range {end = 1024 : i32, start = 0 : i32} : tensor<1024xi32>
     %1 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<1024x!tt.ptr<f32>>
     %2 = tt.addptr %1, %0 : tensor<1024x!tt.ptr<f32>>, tensor<1024xi32>
-    %3 = tt.annotate %2 {tt.contiguity = dense<1024> : tensor<1xi32>} : tensor<1024x!tt.ptr<f32>>
+    %3 = tt.annotate %2 {tt.contiguity = dense<1024> : tensor<1xi32>, tt.divisibility = 16 : i32} : tensor<1024x!tt.ptr<f32>>
     tt.store %3, %arg1 : tensor<1024x!tt.ptr<f32>>
     tt.return
   }
@@ -1653,10 +1654,44 @@ module attributes {"ttg.num-warps" = 4 : i32} {
 
 // CHECK-LABEL:   tt.func @annotate_pointer_tensor(
 // CHECK-SAME:                                     %[[ARG0:.*]]: !tt.ptr<f32> {tt.pointer_range = 32 : i32}, %[[ARG1:.*]]: tensor<1024xf32>) {
-// CHECK-NOT:       tt.annotate
+// CHECK:           %[[OFFSET:.*]] = tt.make_range {end = 1024 : i32, start = 0 : i32, tt.contiguity = dense<1024> : tensor<1xi32>, tt.divisibility = 4 : i32} : tensor<1024xi32>
 // CHECK:           %[[SPLAT:.*]] = tt.splat %[[ARG0]] : !tt.ptr<f32> -> tensor<1024x!tt.ptr<f32>>
-// CHECK:           %[[PTR:.*]] = tt.addptr %[[SPLAT]], %{{.*}} : tensor<1024x!tt.ptr<f32>>, tensor<1024xi32>
+// CHECK:           %[[PTR:.*]] = tt.addptr %[[SPLAT]], %[[OFFSET]] : tensor<1024x!tt.ptr<f32>>, tensor<1024xi32>
 // CHECK:           tt.store %[[PTR]], %[[ARG1]] : tensor<1024x!tt.ptr<f32>>
+
+// -----
+
+// The loop-carried case the frontend emits for tl.multiple_of and
+// tl.max_contiguous inside a loop: the annotation stays on the offset block
+// argument, since it has no defining op to fold into.
+module attributes {"ttg.num-warps" = 4 : i32} {
+  tt.func @annotate_loop_carried_pointer(%arg0: !tt.ptr<f32>, %arg1: i32) -> tensor<1024xf32> {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c4 = arith.constant 4 : index
+    %cst = arith.constant dense<0.000000e+00> : tensor<1024xf32>
+    %0 = tt.make_range {end = 1024 : i32, start = 0 : i32} : tensor<1024xi32>
+    %1 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<1024x!tt.ptr<f32>>
+    %2 = tt.addptr %1, %0 : tensor<1024x!tt.ptr<f32>>, tensor<1024xi32>
+    %3 = tt.splat %arg1 : i32 -> tensor<1024xi32>
+    %4:2 = scf.for %iv = %c0 to %c4 step %c1 iter_args(%ptr = %2, %acc = %cst) -> (tensor<1024x!tt.ptr<f32>>, tensor<1024xf32>) {
+      %5 = tt.annotate %ptr {tt.contiguity = dense<1024> : tensor<1xi32>, tt.divisibility = dense<16> : tensor<1xi32>} : tensor<1024x!tt.ptr<f32>>
+      %6 = tt.load %5 : tensor<1024x!tt.ptr<f32>>
+      %7 = arith.addf %acc, %6 : tensor<1024xf32>
+      %8 = tt.addptr %5, %3 : tensor<1024x!tt.ptr<f32>>, tensor<1024xi32>
+      scf.yield %8, %7 : tensor<1024x!tt.ptr<f32>>, tensor<1024xf32>
+    }
+    tt.return %4#1 : tensor<1024xf32>
+  }
+}
+
+// CHECK-LABEL:   tt.func @annotate_loop_carried_pointer(
+// CHECK:           scf.for %{{.*}} iter_args(%[[BASE:.*]] = %{{.*}}, %[[OFFSET_ARG:.*]] = %{{.*}}, %{{.*}} = %{{.*}}) -> (!tt.ptr<f32>, tensor<1024xi64>, tensor<1024xf32>) {
+// CHECK:             %[[OFFSET:.*]] = tt.annotate %[[OFFSET_ARG]] {tt.contiguity = dense<1024> : tensor<1xi32>, tt.divisibility = dense<4> : tensor<1xi32>} : tensor<1024xi64>
+// CHECK:             %[[TRUNC:.*]] = arith.trunci %[[OFFSET]] : tensor<1024xi64> to tensor<1024xi32>
+// CHECK:             %[[SPLAT:.*]] = tt.splat %[[BASE]] : !tt.ptr<f32> -> tensor<1024x!tt.ptr<f32>>
+// CHECK:             %[[PTR:.*]] = tt.addptr %[[SPLAT]], %[[TRUNC]] : tensor<1024x!tt.ptr<f32>>, tensor<1024xi32>
+// CHECK:             tt.load %[[PTR]] : tensor<1024x!tt.ptr<f32>>
 
 // -----
 

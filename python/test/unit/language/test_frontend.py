@@ -197,6 +197,56 @@ def test_function_argument_hints_tensor():
     run_filecheck(module.str_nodebug(), inspect.getsource(helper.fn))
 
 
+def test_loop_carried_hints_pointer():
+
+    @triton.jit(do_not_specialize=["n", "stride"])
+    def kernel(src, dst, n, stride):
+        offsets = tl.arange(0, 128)
+        ptrs = src + offsets
+        acc = tl.zeros([128], dtype=tl.float32)
+        for _ in range(n):
+            # CHECK: scf.for
+            # CHECK: [[PTRS:%.*]] = tt.annotate %{{.*}} {tt.contiguity = dense<128> : tensor<1xi32>, tt.divisibility = dense<16> : tensor<1xi32>} : tensor<128x!tt.ptr<f32>>
+            ptrs = tl.max_contiguous(tl.multiple_of(ptrs, 16), 128)
+            # CHECK: tt.load [[PTRS]]
+            acc += tl.load(ptrs)
+            # CHECK: tt.addptr [[PTRS]],
+            ptrs += stride
+        tl.store(dst + offsets, acc)
+
+    module = run_parser(kernel, args=(MockTensor(tl.float32), MockTensor(tl.float32), 4, 128))
+    assert module.verify()
+    ir = module.str_nodebug()
+    assert ir.count("tt.annotate") == 1
+    assert not re.search(r"tt\.\w+_arg\d", ir)
+    run_filecheck(ir, inspect.getsource(kernel.fn))
+
+
+def test_loop_carried_hints_integer():
+
+    @triton.jit(do_not_specialize=["n", "stride"])
+    def kernel(src, dst, n, stride):
+        offsets = tl.arange(0, 128)
+        acc = tl.zeros([128], dtype=tl.int32)
+        for _ in range(n):
+            # CHECK: scf.for
+            # CHECK: [[OFFSETS:%.*]] = tt.annotate %{{.*}} {tt.contiguity = dense<128> : tensor<1xi32>, tt.divisibility = dense<8> : tensor<1xi32>} : tensor<128xi32>
+            # CHECK: [[BEFORE:%.*]] = arith.addi [[OFFSETS]],
+            before = offsets + 1
+            tl.max_contiguous(tl.multiple_of(offsets, 8), 128)
+            # CHECK: tt.addptr %{{.*}}, [[OFFSETS]]
+            acc += before + tl.load(src + offsets)
+            offsets += stride
+        tl.store(dst + tl.arange(0, 128), acc)
+
+    module = run_parser(kernel, args=(MockTensor(tl.int32), MockTensor(tl.int32), 4, 128))
+    assert module.verify()
+    ir = module.str_nodebug()
+    assert ir.count("tt.annotate") == 1
+    assert not re.search(r"tt\.\w+_arg\d", ir)
+    run_filecheck(ir, inspect.getsource(kernel.fn))
+
+
 @pytest.mark.parametrize("op", ["min", "max"])
 @pytest.mark.parametrize("return_indices", [False, True])
 @pytest.mark.parametrize("dtype", [tl.float32, tl.int32])
